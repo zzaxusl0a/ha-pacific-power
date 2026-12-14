@@ -45,3 +45,12 @@ Call order matters:
 - Account numbers look like `XXXXXXXX-XXX`: `customerIDN` is the first 8 digits, `accountSequence` the last 3.
 - The initial backfill is capped at 30 days. The utility keeps only about 90 days of hourly data, and 365 days timed out HA's setup.
 - Hourly refreshes overlap 3 days (daily ones 30) to keep API calls down.
+
+## Trust boundary
+
+The portal is a web service we don't control, and its session cookies open the account, so `api.py` treats every reply as untrusted:
+
+- Redirects, and the B2C URLs built from the login page's embedded `SETTINGS`, must stay on the two configured hosts over HTTPS (`_check_url`, `_login_endpoint`). The tenant path must be a plain path. A link anywhere else raises a connection error and nothing is sent.
+- Bodies are read through `_read_text`, which refuses anything over 4 MiB (the largest real reply, a month of daily usage, is far smaller).
+- Usage figures must be finite (`NaN`/`Infinity` parse as JSON and would poison the recorder's cumulative sum), and the coordinator skips readings it can't date or that are dated after tomorrow.
+- One refresh reaches back at most 90 days hourly or 366 daily, whatever the stored history says, so an idle entry can't loop for hours.

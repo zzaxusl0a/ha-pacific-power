@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -18,8 +18,8 @@ from custom_components.pacific_power.config_flow import (
     PacificPowerOptionsFlow,
 )
 from custom_components.pacific_power.const import (
-    CONF_MFA,
     CONF_CUSTOMER_IDN,
+    CONF_MFA,
 )
 from custom_components.pacific_power.coordinator import (
     UPDATE_INTERVAL,
@@ -101,12 +101,17 @@ class TestManualCoordinator:
     async def test_a_gap_since_the_last_sync_is_backfilled(
         self, mock_hass, mfa_entry, mock_account, sample_hourly_readings
     ):
-        """Fetching starts from the newest stored hour, however long ago."""
+        """Fetching starts from the newest stored hour, weeks ago or not.
+
+        (Up to the 90 days the utility keeps; older gaps are cut there.)
+        """
         mock_account.site_idn = 100
         api = _make_mock_api(
             accounts=[mock_account], is_ami=True, hourly=sample_hourly_readings
         )
-        last = datetime(2025, 7, 20, 0, 0, tzinfo=UTC)
+        last = (datetime.now(UTC) - timedelta(days=40)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         mock_get_last_statistics.return_value = {STAT_ID: [{"start": last.timestamp()}]}
         coord = PacificPowerCoordinator(mock_hass, mfa_entry)
 

@@ -12,11 +12,12 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 from cryptography.hazmat.primitives import hashes, serialization
@@ -35,6 +36,16 @@ _MFA_API = "Phonefactor"
 _MFA_SMS = "onewaysms"
 _MFA_STATUS_OK = "200"
 _MFA_MAX_ATTEMPTS = 3
+# The portal is not trusted to be well-behaved: cap what one reply may hold
+# so a runaway or hostile response can't exhaust Home Assistant's memory. The
+# largest expected reply, a month of daily usage, is a few hundred KB.
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK = 64 * 1024
+# Characters left as-is in a B2C transaction ID or policy name when they go
+# into a URL. The portal sends "tx=StateProperties=..." with the "=" bare.
+_B2C_PARAM_SAFE = "="
+# A B2C tenant path: "/bheb2c.onmicrosoft.com/B2C_1A_PAC_signin" and the like.
+_TENANT_PATH_RE = re.compile(r"(/[A-Za-z0-9._\-]+)+")
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
@@ -131,13 +142,35 @@ def _strip_trailing_commas(raw: str) -> str:
 
 
 def _optional_float(value: object) -> float | None:
-    """Parse a numeric API field, returning None when absent or malformed."""
+    """Parse a numeric API field, returning None when absent or malformed.
+
+    Non-finite values are malformed too: JSON parsing lets ``NaN`` and
+    ``Infinity`` through, and one of either would poison the cumulative
+    sum in the recorder for good.
+    """
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
+
+
+async def _read_text(resp: aiohttp.ClientResponse) -> str:
+    """Read a response body, refusing one over ``_MAX_RESPONSE_BYTES``."""
+    length = resp.content_length
+    if length is not None and length > _MAX_RESPONSE_BYTES:
+        raise PacificPowerApiError(f"Response too large: {length} bytes")
+    body = bytearray()
+    while True:
+        chunk = await resp.content.read(_READ_CHUNK)
+        if not chunk:
+            break
+        body += chunk
+        if len(body) > _MAX_RESPONSE_BYTES:
+            raise PacificPowerApiError("Response too large")
+    return body.decode(resp.charset or "utf-8", errors="replace")
 
 
 class PacificPowerApi:
@@ -157,6 +190,12 @@ class PacificPowerApi:
         self._login_url: str = info["login_url"]
         self._subsidiary: str = info["subsidiary"]
         self._policy: str = info["policy"]
+        # The only hosts a redirect may lead to or a login step may post to.
+        # Everything sent carries the session cookies, and the login step the
+        # password, so a link anywhere else is refused.
+        self._hosts: frozenset[str | None] = frozenset(
+            urlsplit(u).hostname for u in (self._base_url, self._login_url)
+        )
 
         self._cookies: dict[str, str] = {}
         self._session: aiohttp.ClientSession | None = None
@@ -328,15 +367,20 @@ class PacificPowerApi:
             if resp.get("response")
             else []
         )
-        return [
-            HourlyUsage(
-                date=item["readDate"],
-                time=item["readTime"],
-                kwh=float(item.get("usage", 0)),
+        readings: list[HourlyUsage] = []
+        for item in items:
+            if "readDate" not in item or "readTime" not in item:
+                continue
+            kwh = _optional_float(item.get("usage", 0))
+            if kwh is None:
+                _LOGGER.debug("Skipping unusable hourly reading: %s", item)
+                continue
+            readings.append(
+                HourlyUsage(
+                    date=str(item["readDate"]), time=str(item["readTime"]), kwh=kwh
+                )
             )
-            for item in items
-            if "readDate" in item and "readTime" in item
-        ]
+        return readings
 
     async def async_get_user_info(self) -> dict:
         """Get the logged-in user's profile."""
@@ -374,15 +418,22 @@ class PacificPowerApi:
             .get("dailyUsageList", {})
             .get("usgHistoryLineItem", [])
         )
-        return [
-            DailyUsage(
-                date=item["usagePeriodEndDate"],
-                kwh=float(item.get("kwhUsageQuantity", 0)),
-                returned_kwh=_optional_float(item.get("kwhReverseUsageQuantity")),
+        readings: list[DailyUsage] = []
+        for item in items:
+            if "usagePeriodEndDate" not in item:
+                continue
+            kwh = _optional_float(item.get("kwhUsageQuantity", 0))
+            if kwh is None:
+                _LOGGER.debug("Skipping unusable daily reading: %s", item)
+                continue
+            readings.append(
+                DailyUsage(
+                    date=str(item["usagePeriodEndDate"]),
+                    kwh=kwh,
+                    returned_kwh=_optional_float(item.get("kwhReverseUsageQuantity")),
+                )
             )
-            for item in items
-            if "usagePeriodEndDate" in item
-        ]
+        return readings
 
     # -- Internal: login steps --
 
@@ -427,37 +478,52 @@ class PacificPowerApi:
             _collect_cookies(resp, self._cookies)
             if resp.status != 200:
                 raise PacificPowerConnectionError(f"Key exchange failed: {resp.status}")
-            encrypted_aes = await resp.text()
+            encrypted_aes = await _read_text(resp)
 
-        self._aes_key = enc_key.decrypt(
-            base64.b64decode(encrypted_aes),
-            padding.OAEP(
-                mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                algorithm=hashes.SHA256(),
-                label=None,
-            ),
+        try:
+            self._aes_key = enc_key.decrypt(
+                base64.b64decode(encrypted_aes),
+                padding.OAEP(
+                    mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                    algorithm=hashes.SHA256(),
+                    label=None,
+                ),
+            )
+        except ValueError as err:
+            raise PacificPowerConnectionError("Key exchange returned garbage") from err
+        if len(self._aes_key) not in (16, 24, 32):
+            raise PacificPowerConnectionError("Key exchange returned a bad key")
+
+    def _check_url(self, url: str) -> str:
+        """Return the URL if it points at one of the utility's hosts over TLS."""
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.hostname not in self._hosts:
+            raise PacificPowerConnectionError(
+                f"Refusing to follow a link off the utility's sites: {url[:120]}"
+            )
+        return url
+
+    def _login_endpoint(self, tenant_path: str, path: str, **params: str) -> str:
+        """Build a B2C URL from values the login page supplied.
+
+        The page is served by the login host but is still parsed text, so
+        the result must stay on that host, and the tenant must be a plain
+        path: no "@" that would turn the host into a username, no query.
+        """
+        if tenant_path and not _TENANT_PATH_RE.fullmatch(tenant_path):
+            raise PacificPowerConnectionError(
+                f"Refusing an odd tenant path from the login page: {tenant_path[:80]}"
+            )
+        query = "&".join(
+            f"{key}={quote(value, safe=_B2C_PARAM_SAFE)}"
+            for key, value in params.items()
         )
+        return self._check_url(f"{self._login_url}{tenant_path}{path}?{query}")
 
     async def _b2c_login(self) -> None:
-        url = f"{self._base_url}/oauth2/authorization/{self._policy}"
-        for _ in range(10):
-            async with self._session.get(
-                url,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=30),
-                headers={"Cookie": self._cookie_str()},
-            ) as resp:
-                _collect_cookies(resp, self._cookies)
-                if resp.status in (301, 302, 303, 307, 308):
-                    url = resp.headers["Location"]
-                    if not url.startswith("http"):
-                        url = urljoin(str(resp.url), url)
-                    continue
-                html = await resp.text()
-                final_url = str(resp.url)
-                break
-        else:
-            raise PacificPowerConnectionError("Too many redirects")
+        html, final_url = await self._follow_redirects(
+            f"{self._base_url}/oauth2/authorization/{self._policy}"
+        )
 
         match = _SETTINGS_RE.search(html)
         if not match:
@@ -482,7 +548,7 @@ class PacificPowerApi:
             f"&password={quote(self._password, safe='')}"
         )
         async with self._session.post(
-            f"{self._login_url}{tenant_path}/SelfAsserted?tx={trans_id}&p={policy}",
+            self._login_endpoint(tenant_path, "/SelfAsserted", tx=trans_id, p=policy),
             data=body.encode("utf-8"),
             headers={
                 "X-CSRF-TOKEN": csrf,
@@ -496,23 +562,30 @@ class PacificPowerApi:
             timeout=aiohttp.ClientTimeout(total=30),
         ) as resp:
             _collect_cookies(resp, self._cookies)
-            resp_body = await resp.text()
+            resp_body = await _read_text(resp)
             if '"status":"200"' not in resp_body:
                 raise PacificPowerAuthError("Invalid username or password")
 
         html, page_url = await self._follow_redirects(
-            f"{self._login_url}{tenant_path}"
-            f"/api/CombinedSigninAndSignup/confirmed"
-            f"?csrf_token={csrf}&tx={trans_id}&p={policy}"
+            self._login_endpoint(
+                tenant_path,
+                "/api/CombinedSigninAndSignup/confirmed",
+                csrf_token=csrf,
+                tx=trans_id,
+                p=policy,
+            )
         )
         self._raise_if_mfa(html, page_url)
 
     async def _follow_redirects(self, url: str) -> tuple[str, str]:
         """GET a URL, following redirects by hand to keep the cookies.
 
-        Returns the final page's body and URL.
+        Every hop carries the session cookies, so a redirect anywhere but
+        the utility's own hosts, or over plain HTTP, is refused. Returns the
+        final page's body and URL.
         """
         assert self._session is not None
+        url = self._check_url(url)
         for _ in range(10):
             async with self._session.get(
                 url,
@@ -522,11 +595,11 @@ class PacificPowerApi:
             ) as resp:
                 _collect_cookies(resp, self._cookies)
                 if resp.status in (301, 302, 303, 307, 308):
-                    url = resp.headers.get("Location", "")
-                    if not url.startswith("http"):
-                        url = urljoin(str(resp.url), url)
+                    url = self._check_url(
+                        urljoin(str(resp.url), resp.headers.get("Location", ""))
+                    )
                     continue
-                return await resp.text(), str(resp.url)
+                return await _read_text(resp), str(resp.url)
         raise PacificPowerConnectionError("Too many redirects")
 
     def _raise_if_mfa(self, html: str, page_url: str) -> None:
@@ -582,8 +655,12 @@ class PacificPowerApi:
         mfa = self._mfa
         try:
             async with self._session.post(
-                f"{self._login_url}{mfa.tenant_path}/{_MFA_API}/verify"
-                f"?tx={mfa.trans_id}&p={mfa.policy}",
+                self._login_endpoint(
+                    mfa.tenant_path,
+                    f"/{_MFA_API}/verify",
+                    tx=mfa.trans_id,
+                    p=mfa.policy,
+                ),
                 data=body.encode("utf-8"),
                 headers={
                     "X-CSRF-TOKEN": mfa.csrf,
@@ -597,7 +674,7 @@ class PacificPowerApi:
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 _collect_cookies(resp, self._cookies)
-                text = await resp.text()
+                text = await _read_text(resp)
         except aiohttp.ClientError as err:
             raise PacificPowerConnectionError(
                 "Failed to connect to utility portal"
@@ -643,9 +720,13 @@ class PacificPowerApi:
             )
         try:
             await self._follow_redirects(
-                f"{self._login_url}{mfa.tenant_path}"
-                f"/api/{_MFA_API}/confirmed"
-                f"?csrf_token={mfa.csrf}&tx={mfa.trans_id}&p={mfa.policy}"
+                self._login_endpoint(
+                    mfa.tenant_path,
+                    f"/api/{_MFA_API}/confirmed",
+                    csrf_token=mfa.csrf,
+                    tx=mfa.trans_id,
+                    p=mfa.policy,
+                )
             )
         except aiohttp.ClientError as err:
             raise PacificPowerConnectionError(
@@ -684,7 +765,7 @@ class PacificPowerApi:
             timeout=aiohttp.ClientTimeout(total=60),
         ) as resp:
             _collect_cookies(resp, self._cookies)
-            text = await resp.text()
+            text = await _read_text(resp)
 
             if resp.status == 401:
                 raise PacificPowerAuthError("Session expired")

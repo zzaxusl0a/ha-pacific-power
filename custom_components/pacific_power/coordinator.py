@@ -68,6 +68,14 @@ UPDATE_INTERVAL = timedelta(hours=12)
 OVERLAP_DAYS_DAILY = 30
 OVERLAP_DAYS_HOURLY = 3
 INITIAL_HISTORY_DAYS = 30
+# How far back one refresh may reach, whatever the stored history says. The
+# utility keeps about 90 days of hourly data, and each hourly day is one API
+# call, so an entry that sat idle for a year must not loop for hours.
+MAX_HOURLY_DAYS = 90
+MAX_DAILY_DAYS = 366
+# A reading dated later than this far ahead of now is bogus: stored, it would
+# become the newest statistic and every later refresh would start after today.
+FUTURE_SLACK = timedelta(days=1)
 CONSECUTIVE_FAILURES_FOR_REPAIR = 3
 # A price change scheduled for the top of the hour lands a moment after it,
 # so look up the price this long after each reading starts.
@@ -113,6 +121,30 @@ def _price(value: Any) -> float | None:
     if not math.isfinite(price) or price < 0:
         return None
     return price
+
+
+def _reading_start(
+    date_str: str, hour_offset: int, tz: ZoneInfo, now: datetime
+) -> datetime | None:
+    """Turn a portal date into a reading's start, or None if it's unusable.
+
+    The portal's dates aren't trusted: a malformed one must not fail the
+    whole refresh, and one in the future must not be stored.
+    """
+    try:
+        start = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=tz)
+    except (TypeError, ValueError):
+        _LOGGER.debug("Skipping reading with unusable date %r", date_str)
+        return None
+    start += timedelta(hours=hour_offset)
+    if start > now + FUTURE_SLACK:
+        _LOGGER.warning("Skipping reading dated in the future: %s", start)
+        return None
+    return start
+
+
+def _usable_kwh(kwh: float) -> bool:
+    return math.isfinite(kwh) and kwh >= 0
 
 
 class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
@@ -292,7 +324,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
 
     async def _fetch_hourly(self, api: PacificPowerApi) -> datetime | None:
         """Fetch hour-by-hour data for AMI meters."""
-        start = await self._fetch_start(OVERLAP_DAYS_HOURLY)
+        start = await self._fetch_start(OVERLAP_DAYS_HOURLY, max_days=MAX_HOURLY_DAYS)
 
         tz = ZoneInfo(self._entry.data.get(CONF_TIMEZONE, self.hass.config.time_zone))
         now = datetime.now(UTC)
@@ -313,20 +345,25 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
 
         normalized: list[tuple[datetime, float]] = []
         for reading in deduped.values():
-            if reading.kwh < 0:
+            if not _usable_kwh(reading.kwh):
                 continue
             # readTime is hour-ending: "01:00" covers 00:00-01:00
-            hour = int(reading.time.split(":")[0])
-            start_dt = datetime.strptime(reading.date, "%Y-%m-%d").replace(
-                tzinfo=tz
-            ) + timedelta(hours=hour - 1)
-            normalized.append((start_dt, reading.kwh))
+            try:
+                hour = int(reading.time.split(":")[0])
+            except ValueError:
+                _LOGGER.debug("Skipping reading with unusable time %r", reading.time)
+                continue
+            if not 0 <= hour <= 24:
+                continue
+            start_dt = _reading_start(reading.date, hour - 1, tz, now)
+            if start_dt is not None:
+                normalized.append((start_dt, reading.kwh))
 
         return await self._insert_statistics(normalized)
 
     async def _fetch_daily(self, api: PacificPowerApi) -> datetime | None:
         """Fetch day-by-day data for non-AMI meters."""
-        start = await self._fetch_start(OVERLAP_DAYS_DAILY)
+        start = await self._fetch_start(OVERLAP_DAYS_DAILY, max_days=MAX_DAILY_DAYS)
         readings = await self._fetch_daily_readings(api, start)
 
         await self._insert_returned(readings)
@@ -340,7 +377,9 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         The interval endpoint only reports delivered energy, so export comes
         from the daily view even when consumption is hourly.
         """
-        start = await self._fetch_start(OVERLAP_DAYS_DAILY, "energy_returned")
+        start = await self._fetch_start(
+            OVERLAP_DAYS_DAILY, "energy_returned", max_days=MAX_DAILY_DAYS
+        )
         readings = await self._fetch_daily_readings(api, start)
         await self._insert_returned(readings)
 
@@ -381,22 +420,30 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         interval data for the same date.
         """
         tz = ZoneInfo(self._entry.data.get(CONF_TIMEZONE, self.hass.config.time_zone))
+        now = datetime.now(UTC)
         normalized: list[tuple[datetime, float]] = []
         for date_str, kwh in values:
-            if kwh < 0:
+            if not _usable_kwh(kwh):
                 continue
-            start_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=tz)
-            normalized.append((start_dt, kwh))
+            start_dt = _reading_start(date_str, 0, tz, now)
+            if start_dt is not None:
+                normalized.append((start_dt, kwh))
         return normalized
 
     async def _fetch_start(
-        self, overlap_days: int, kind: str = "energy_consumption"
+        self,
+        overlap_days: int,
+        kind: str = "energy_consumption",
+        max_days: int = MAX_DAILY_DAYS,
     ) -> datetime:
-        """Return the datetime to start fetching from."""
+        """Return the datetime to start fetching from, at most max_days ago."""
+        now = datetime.now(UTC)
         last_ts = await self._last_statistic_time(kind)
         if last_ts:
-            return last_ts - timedelta(days=overlap_days)
-        return datetime.now(UTC) - timedelta(days=INITIAL_HISTORY_DAYS)
+            start = last_ts - timedelta(days=overlap_days)
+        else:
+            start = now - timedelta(days=INITIAL_HISTORY_DAYS)
+        return max(start, now - timedelta(days=max_days))
 
     async def _last_statistic_time(
         self, kind: str = "energy_consumption"

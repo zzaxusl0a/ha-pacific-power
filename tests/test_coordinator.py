@@ -41,7 +41,6 @@ from .conftest import (
     mock_statistics_during_period,
 )
 
-
 # ---- Helpers ----
 
 
@@ -524,15 +523,27 @@ class TestFetchStart:
 
     @pytest.mark.asyncio
     async def test_with_existing_stats(self, mock_hass, mock_entry):
-        ts = datetime(2025, 8, 1, 12, 0, tzinfo=UTC).timestamp()
+        last = datetime.now(UTC).replace(microsecond=0) - timedelta(days=10)
         stat_id = "pacific_power:12345_001_energy_consumption"
         mock_get_last_statistics.return_value = {
-            stat_id: [{"start": ts}]
+            stat_id: [{"start": last.timestamp()}]
         }
         coord = _make_coordinator(mock_hass, mock_entry)
-        start = await coord._fetch_start(30)
-        expected = datetime(2025, 8, 1, 12, 0, tzinfo=UTC) - timedelta(days=30)
-        assert start == expected
+        start = await coord._fetch_start(3)
+        assert start == last - timedelta(days=3)
+        mock_get_last_statistics.return_value = {}
+
+    @pytest.mark.asyncio
+    async def test_old_stats_clamped_to_max_days(self, mock_hass, mock_entry):
+        """An entry idle for a year doesn't fetch a year, one call per day."""
+        last = datetime.now(UTC) - timedelta(days=400)
+        stat_id = "pacific_power:12345_001_energy_consumption"
+        mock_get_last_statistics.return_value = {
+            stat_id: [{"start": last.timestamp()}]
+        }
+        coord = _make_coordinator(mock_hass, mock_entry)
+        start = await coord._fetch_start(3, max_days=90)
+        assert 89 <= (datetime.now(UTC) - start).days <= 90
         mock_get_last_statistics.return_value = {}
 
 

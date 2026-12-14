@@ -6,8 +6,7 @@ import base64
 import json
 import os
 from datetime import datetime
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -51,6 +50,13 @@ def _make_mock_response(
     resp.status = status
     resp.url = url
     resp.text = AsyncMock(return_value=text)
+    # The client reads bodies in chunks through resp.content so it can cap
+    # their size; a mock serves the whole body, then end of stream.
+    encoded = text.encode()
+    resp.content_length = len(encoded)
+    resp.charset = None
+    resp.content = MagicMock()
+    resp.content.read = AsyncMock(side_effect=[encoded, b""])
     resp.headers = MagicMock()
     resp.headers.getall = MagicMock(return_value=[])
     if headers:
