@@ -51,6 +51,7 @@ from .const import (
     CONF_COST_ENTITY,
     CONF_COST_PER_KWH,
     CONF_CUSTOMER_IDN,
+    CONF_MFA,
     CONF_SERVICE_ADDRESS,
     CONF_SERVICE_LABEL,
     CONF_STAT_KEY,
@@ -83,7 +84,8 @@ class PacificPowerData:
 
     account: AccountInfo
     last_data_received: datetime | None
-    last_updated: datetime
+    # None until the first sync of an account that's synced by hand.
+    last_updated: datetime | None
 
 
 def _slugify(value: str) -> str:
@@ -119,9 +121,18 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
     config_entry: PacificPowerConfigEntry
 
     def __init__(self, hass: Any, entry: PacificPowerConfigEntry) -> None:
-        super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=UPDATE_INTERVAL)
+        # An account that asks for an SMS code at each login can't be polled:
+        # it's synced by hand with ``async_manual_sync``.
+        self.manual_sync: bool = bool(entry.data.get(CONF_MFA))
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=DOMAIN,
+            update_interval=None if self.manual_sync else UPDATE_INTERVAL,
+        )
         self._entry = entry
         self._last_data_received: datetime | None = None
+        self._last_sync: datetime | None = None
         self._consecutive_failures: int = 0
         self._account = AccountInfo(
             customer_idn=entry.data[CONF_CUSTOMER_IDN],
@@ -132,6 +143,12 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         self._stat_key = entry_stat_key(entry)
 
     async def _async_update_data(self) -> PacificPowerData:
+        if self.manual_sync:
+            # No login, so no SMS code: show what the last sync stored.
+            if self._last_data_received is None:
+                self._last_data_received = await self._last_statistic_time()
+            return self._data(self._last_sync)
+
         api = PacificPowerApi(
             username=self._entry.data[CONF_USERNAME],
             password=self._entry.data[CONF_PASSWORD],
@@ -140,20 +157,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         try:
             await api.async_start()
             await api.async_login()
-
-            user = await api.async_get_user_info()
-            accounts = await api.async_get_accounts(user.get("webUserId", ""))
-
-            self._match_account(accounts)
-
-            is_ami = await api.async_is_ami_meter(self._account)
-            _LOGGER.debug("AMI meter: %s", is_ami)
-
-            if is_ami and self._account.site_idn:
-                new_data_ts = await self._fetch_hourly(api)
-                await self._fetch_returned_daily(api)
-            else:
-                new_data_ts = await self._fetch_daily(api)
+            new_data_ts = await self._async_fetch(api)
         except PacificPowerAuthError as err:
             self._consecutive_failures += 1
             raise ConfigEntryAuthFailed(
@@ -189,11 +193,43 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
 
         if new_data_ts:
             self._last_data_received = new_data_ts
-        now = datetime.now(UTC)
+        return self._data(datetime.now(UTC))
+
+    async def async_manual_sync(self, api: PacificPowerApi) -> datetime | None:
+        """Fetch and store usage through a client that's already logged in.
+
+        Used for accounts that need an SMS code to log in, where the user
+        signs in once and this does the work a poll would. Errors propagate
+        as API errors for the caller to show.
+        """
+        new_data_ts = await self._async_fetch(api)
+        if new_data_ts:
+            self._last_data_received = new_data_ts
+        self._last_sync = datetime.now(UTC)
+        self.async_set_updated_data(self._data(self._last_sync))
+        return self._last_data_received
+
+    async def _async_fetch(self, api: PacificPowerApi) -> datetime | None:
+        """Fetch usage for this service and insert the statistics."""
+        user = await api.async_get_user_info()
+        accounts = await api.async_get_accounts(user.get("webUserId", ""))
+
+        self._match_account(accounts)
+
+        is_ami = await api.async_is_ami_meter(self._account)
+        _LOGGER.debug("AMI meter: %s", is_ami)
+
+        if is_ami and self._account.site_idn:
+            new_data_ts = await self._fetch_hourly(api)
+            await self._fetch_returned_daily(api)
+            return new_data_ts
+        return await self._fetch_daily(api)
+
+    def _data(self, last_updated: datetime | None) -> PacificPowerData:
         return PacificPowerData(
             account=self._account,
             last_data_received=self._last_data_received,
-            last_updated=now,
+            last_updated=last_updated,
         )
 
     def _match_account(self, accounts: list[AccountInfo]) -> None:
@@ -357,14 +393,22 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         self, overlap_days: int, kind: str = "energy_consumption"
     ) -> datetime:
         """Return the datetime to start fetching from."""
+        last_ts = await self._last_statistic_time(kind)
+        if last_ts:
+            return last_ts - timedelta(days=overlap_days)
+        return datetime.now(UTC) - timedelta(days=INITIAL_HISTORY_DAYS)
+
+    async def _last_statistic_time(
+        self, kind: str = "energy_consumption"
+    ) -> datetime | None:
+        """Return the start of the newest stored statistic, if there is one."""
         stat_id = _make_stat_id(self._stat_key, kind)
         last_stats = await get_instance(self.hass).async_add_executor_job(
             get_last_statistics, self.hass, 1, stat_id, False, {"start"}
         )
         if last_stats and stat_id in last_stats:
-            last_ts = datetime.fromtimestamp(last_stats[stat_id][0]["start"], tz=UTC)
-            return last_ts - timedelta(days=overlap_days)
-        return datetime.now(UTC) - timedelta(days=INITIAL_HISTORY_DAYS)
+            return datetime.fromtimestamp(last_stats[stat_id][0]["start"], tz=UTC)
+        return None
 
     async def _insert_statistics(
         self, readings: list[tuple[datetime, float]]

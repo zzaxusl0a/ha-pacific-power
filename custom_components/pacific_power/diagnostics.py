@@ -35,7 +35,9 @@ async def async_get_config_entry_diagnostics(
             "last_data_received": (
                 data.last_data_received.isoformat() if data.last_data_received else None
             ),
-            "last_updated": data.last_updated.isoformat(),
+            "last_updated": data.last_updated.isoformat()
+            if data.last_updated
+            else None,
         }
 
     return async_redact_data(

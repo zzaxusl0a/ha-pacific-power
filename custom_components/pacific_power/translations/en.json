@@ -2,13 +2,17 @@
   "config": {
     "abort": {
       "already_configured": "This service is already configured.",
-      "reauth_successful": "Re-authentication was successful."
+      "reauth_successful": "Re-authentication was successful.",
+      "no_accounts": "No accounts found for this login.",
+      "too_many_attempts": "Too many incorrect verification codes. Start again to get a new one."
     },
     "error": {
       "cannot_connect": "Unable to connect. Please try again later.",
       "invalid_auth": "Invalid username or password.",
       "no_accounts": "No accounts found for this login.",
-      "unknown": "An unexpected error occurred."
+      "unknown": "An unexpected error occurred.",
+      "invalid_code": "That code wasn't accepted. Check it and try again, or ask for a new one.",
+      "mfa_send_failed": "The utility couldn't send a verification code. Try again in a moment."
     },
     "step": {
       "user": {
@@ -22,6 +26,18 @@
           "utility": "Select your PacifiCorp utility brand",
           "username": "Your account login email",
           "password": "Your account password"
+        }
+      },
+      "mfa": {
+        "title": "Verification code",
+        "description": "Your account uses multi-factor authentication. A verification code was texted to {phone}.\n\nThe utility asks for a code at every login, so this integration can't refresh on its own: after setup, use **Configure → Sync now** to pull new usage, about once a week.",
+        "data": {
+          "code": "Verification code",
+          "resend": "Send a new code"
+        },
+        "data_description": {
+          "code": "The 6-digit code from the text message",
+          "resend": "Tick this and submit to have a new code sent instead"
         }
       },
       "select_account": {
@@ -64,14 +80,58 @@
         "data_description": {
           "cost_per_kwh": "Your marginal electricity rate (currency per kWh), used to generate a cost statistic for the Energy dashboard. With a price entity set, this is the fallback rate for times the entity has no recorded price. Set to 0 to disable it.",
           "cost_entity": "Optional. An entity holding your price per kWh (an input_number, a template sensor or a price sensor). Each hour is costed at the price it had then, from the recorder's history. Leave empty to use the fixed rate only."
+        },
+        "menu_options": {
+          "settings": "Cost options",
+          "sync": "Sync now"
+        }
+      },
+      "settings": {
+        "title": "Options",
+        "data": {
+          "cost_per_kwh": "Cost per kWh",
+          "cost_entity": "Price entity"
+        },
+        "data_description": {
+          "cost_per_kwh": "Your marginal electricity rate (currency per kWh), used to generate a cost statistic for the Energy dashboard. With a price entity set, this is the fallback rate for times the entity has no recorded price. Set to 0 to disable it.",
+          "cost_entity": "Optional. An entity holding your price per kWh (an input_number, a template sensor or a price sensor). Each hour is costed at the price it had then, from the recorder's history. Leave empty to use the fixed rate only."
+        }
+      },
+      "sync_code": {
+        "title": "Verification code",
+        "description": "A verification code was texted to {phone}. Enter it to sign in and import new usage. This can take a little while.",
+        "data": {
+          "code": "Verification code",
+          "resend": "Send a new code"
+        },
+        "data_description": {
+          "code": "The 6-digit code from the text message",
+          "resend": "Tick this and submit to have a new code sent instead"
         }
       }
+    },
+    "abort": {
+      "sync_complete": "Sync complete. Usage is now up to date through {through}.",
+      "sync_no_data": "Signed in, but the utility has no usage data to import yet.",
+      "sync_failed": "The sync failed: {error}",
+      "cannot_connect": "Unable to connect. Please try again later.",
+      "invalid_auth": "Sign-in failed. Check your credentials under Reconfigure.",
+      "mfa_send_failed": "The utility couldn't send a verification code. Try again in a moment.",
+      "too_many_attempts": "Too many incorrect verification codes. Start the sync again to get a new one.",
+      "not_loaded": "The integration isn't loaded. Reload it, then try again.",
+      "unknown": "An unexpected error occurred."
+    },
+    "error": {
+      "invalid_code": "That code wasn't accepted. Check it and try again, or ask for a new one.",
+      "mfa_send_failed": "The utility couldn't send a verification code. Try again in a moment.",
+      "cannot_connect": "Unable to connect. Please try again later.",
+      "invalid_auth": "Sign-in failed. Check your credentials under Reconfigure."
     }
   },
   "issues": {
     "persistent_failure": {
       "title": "Unable to reach {name}",
-      "description": "The integration has failed to connect {count} times in a row. The last error was:\n\n> {error}\n\nThis may indicate a problem with your account credentials, that MFA was enabled on your account, or that PacifiCorp's portal is experiencing an extended outage. Check your credentials and try reloading the integration."
+      "description": "The integration has failed to connect {count} times in a row. The last error was:\n\n> {error}\n\nThis may indicate a problem with your account credentials, that the account now asks for a verification code (re-authenticate to switch to manual syncing), or that PacifiCorp's portal is experiencing an extended outage. Check your credentials and try reloading the integration."
     }
   },
   "exceptions": {

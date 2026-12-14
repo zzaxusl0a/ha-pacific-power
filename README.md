@@ -63,7 +63,7 @@ If one account has more than one service (for example a house and a shop on the 
 ### Prerequisites
 
 - An active Pacific Power or Rocky Mountain Power account with online portal access
-- Multi-factor authentication (MFA) **must be disabled** on the account — the integration cannot handle MFA challenges
+- Multi-factor authentication (MFA) is supported by syncing by hand, see [Accounts with multi-factor authentication](#accounts-with-multi-factor-authentication). Without MFA, the integration refreshes by itself
 - The `cryptography` Python package (installed automatically by HA)
 
 ### Options
@@ -161,9 +161,23 @@ automation:
           message: "New energy data received — check the Energy Dashboard for details."
 ```
 
+## Accounts with multi-factor authentication
+
+If your account sends a verification code by text message when you log in, the integration notices and asks for the code during setup. It can't refresh on its own, because the utility would text you a new code at every login. Instead you sync by hand, as often as you like (about once a week is plenty: the utility keeps roughly 90 days of hourly data, and each sync picks up from the newest hour stored):
+
+1. Open the integration's card and choose **Configure → Sync now**.
+2. The utility texts a code to the phone on its account. Enter it in the dialog (tick **Send a new code** and submit if it doesn't arrive).
+3. The integration signs in, imports everything new, and tells you how far the data now goes.
+
+Setup takes one code to find your account. The first sync after setup takes another, and fills in the last 30 days.
+
+Between syncs the two diagnostic sensors show the age of the data, and the Energy Dashboard keeps what was imported. If you'd rather not text a code at all, the utility's portal lets you turn MFA off, and the integration then refreshes by itself.
+
+An account that turns MFA on later fails its next automatic refresh and asks you to re-authenticate. Enter your password there and the integration switches itself to manual syncs, keeping your history.
+
 ## Known Limitations
 
-- **MFA must be disabled** — the integration authenticates programmatically and cannot handle multi-factor challenges
+- **MFA means manual syncs** — the utility texts a code at every login and offers no "trust this device" option, so an account with MFA can't refresh by itself; see [below](#accounts-with-multi-factor-authentication). Only the text-message (SMS) method is supported
 - **Data is not real-time** — usage data from the utility is typically delayed 24–48 hours
 - **Reverse-engineered API** — this integration uses the same encrypted protocol as PacifiCorp's web portal; if PacifiCorp changes their portal, the integration may break until updated
 - **One service per entry** — each config entry tracks a single service (meter); add one entry per account or service
@@ -174,7 +188,7 @@ automation:
 ### "Invalid username or password"
 - Verify your credentials work on the utility's website ([Pacific Power](https://www.pacificpower.net/) or [Rocky Mountain Power](https://www.rockymountainpower.net/))
 - Make sure you selected the correct utility in the setup dropdown
-- Check that MFA is disabled on your account
+- If your account uses multi-factor authentication, the integration asks for the texted code during setup
 
 ### "No accounts found for this login"
 - Login worked, but the portal returned no metered service agreements for the selected utility

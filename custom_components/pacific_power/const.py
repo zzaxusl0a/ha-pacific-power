@@ -16,6 +16,9 @@ CONF_TIMEZONE = "timezone"
 # agreement sequence appended for any other service on the same account.
 CONF_STAT_KEY = "stat_key"
 CONF_SERVICE_LABEL = "service_label"
+# The account asks for an SMS code at every login, so the integration can't
+# poll by itself: the user syncs by hand from the integration's options.
+CONF_MFA = "mfa"
 
 CONF_UTILITY = "utility"
 UTILITY_PACIFIC_POWER = "pacific_power"

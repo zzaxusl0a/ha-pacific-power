@@ -28,6 +28,13 @@ from .const import UTILITY_DOMAINS, UTILITY_PACIFIC_POWER
 _LOGGER = logging.getLogger(__name__)
 
 _SETTINGS_RE = re.compile(r"var\s+SETTINGS\s*=\s*(\{.*?\})\s*;", re.DOTALL)
+_UV_PHONE_RE = re.compile(r"var\s+UV_PHONE\s*=\s*(\{.*?\})\s*;", re.DOTALL)
+# B2C's wording: the verification service is "Phonefactor", and a text
+# message is the "onewaysms" authentication type.
+_MFA_API = "Phonefactor"
+_MFA_SMS = "onewaysms"
+_MFA_STATUS_OK = "200"
+_MFA_MAX_ATTEMPTS = 3
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
@@ -44,6 +51,37 @@ class PacificPowerAuthError(PacificPowerApiError):
 
 class PacificPowerConnectionError(PacificPowerApiError):
     """Connection to Pacific Power failed."""
+
+
+class PacificPowerMfaRequired(PacificPowerAuthError):
+    """The password was accepted, but the account needs an SMS verification code.
+
+    Subclasses the auth error so anything that doesn't handle MFA still treats
+    it as a failed login. ``async_request_mfa_code`` and
+    ``async_submit_mfa_code`` finish the login on the same client.
+    """
+
+
+class PacificPowerInvalidCode(PacificPowerAuthError):
+    """The verification code was wrong or has expired."""
+
+    def __init__(self, message: str, attempts_left: int) -> None:
+        super().__init__(message)
+        self.attempts_left = attempts_left
+
+
+@dataclass
+class _MfaState:
+    """Where a login paused for the verification code."""
+
+    trans_id: str
+    csrf: str
+    tenant_path: str
+    policy: str
+    referer: str
+    phone_id: int
+    masked_number: str
+    attempts_left: int = _MFA_MAX_ATTEMPTS
 
 
 @dataclass
@@ -86,6 +124,12 @@ def _collect_cookies(resp: aiohttp.ClientResponse, cookies: dict[str, str]) -> N
                 cookies[nv[:eq]] = nv[eq + 1 :]
 
 
+def _strip_trailing_commas(raw: str) -> str:
+    """Make B2C's embedded settings valid JSON."""
+    raw = re.sub(r",\s*}", "}", raw)
+    return re.sub(r",\s*]", "]", raw)
+
+
 def _optional_float(value: object) -> float | None:
     """Parse a numeric API field, returning None when absent or malformed."""
     if value is None or value == "":
@@ -119,6 +163,12 @@ class PacificPowerApi:
         self._sign_key: rsa.RSAPrivateKey | None = None
         self._aes_key: bytes | None = None
         self._web_user_id: str | None = None
+        self._mfa: _MfaState | None = None
+
+    @property
+    def mfa_phone(self) -> str:
+        """The masked number the verification code goes to, e.g. XXX-XXX-1234."""
+        return self._mfa.masked_number if self._mfa else ""
 
     async def async_start(self) -> None:
         """Create the HTTP session."""
@@ -450,27 +500,158 @@ class PacificPowerApi:
             if '"status":"200"' not in resp_body:
                 raise PacificPowerAuthError("Invalid username or password")
 
-        confirm_url = (
+        html, page_url = await self._follow_redirects(
             f"{self._login_url}{tenant_path}"
             f"/api/CombinedSigninAndSignup/confirmed"
             f"?csrf_token={csrf}&tx={trans_id}&p={policy}"
         )
+        self._raise_if_mfa(html, page_url)
+
+    async def _follow_redirects(self, url: str) -> tuple[str, str]:
+        """GET a URL, following redirects by hand to keep the cookies.
+
+        Returns the final page's body and URL.
+        """
+        assert self._session is not None
         for _ in range(10):
             async with self._session.get(
-                confirm_url,
+                url,
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=30),
                 headers={"Cookie": self._cookie_str()},
             ) as resp:
                 _collect_cookies(resp, self._cookies)
                 if resp.status in (301, 302, 303, 307, 308):
-                    confirm_url = resp.headers.get("Location", "")
-                    if not confirm_url.startswith("http"):
-                        confirm_url = urljoin(str(resp.url), confirm_url)
+                    url = resp.headers.get("Location", "")
+                    if not url.startswith("http"):
+                        url = urljoin(str(resp.url), url)
                     continue
-                break
-        else:
-            raise PacificPowerConnectionError("Too many redirects")
+                return await resp.text(), str(resp.url)
+        raise PacificPowerConnectionError("Too many redirects")
+
+    def _raise_if_mfa(self, html: str, page_url: str) -> None:
+        """Pause the login if B2C stopped to ask for a verification code.
+
+        With MFA on, the step after the password serves the verification
+        page instead of redirecting back to the portal. Its settings name
+        the verification service, and a ``UV_PHONE`` variable lists the
+        phones on file.
+        """
+        match = _SETTINGS_RE.search(html)
+        if not match:
+            return
+        try:
+            settings = json.loads(_strip_trailing_commas(match.group(1)))
+        except json.JSONDecodeError:
+            return
+        if settings.get("api") != _MFA_API:
+            return
+
+        phone_id, masked = 0, ""
+        phone_match = _UV_PHONE_RE.search(html)
+        if phone_match:
+            try:
+                phones = json.loads(phone_match.group(1)).get("PhoneNumbers") or []
+            except json.JSONDecodeError:
+                phones = []
+            if phones:
+                phone_id = int(phones[0].get("Id", 0))
+                masked = str(phones[0].get("MaskedNumber", ""))
+        if not phone_id:
+            raise PacificPowerAuthError(
+                "The account asks for a verification code but has no phone "
+                "number on file to send it to"
+            )
+
+        self._mfa = _MfaState(
+            trans_id=settings.get("transId", ""),
+            csrf=settings.get("csrf", ""),
+            tenant_path=settings.get("hosts", {}).get("tenant", ""),
+            policy=settings.get("hosts", {}).get("policy", ""),
+            referer=page_url,
+            phone_id=phone_id,
+            masked_number=masked,
+        )
+        raise PacificPowerMfaRequired("Verification code required")
+
+    # -- Internal: multi-factor verification --
+
+    async def _mfa_verify(self, body: str) -> dict:
+        """POST to the verification service and return its JSON answer."""
+        assert self._session is not None and self._mfa is not None
+        mfa = self._mfa
+        try:
+            async with self._session.post(
+                f"{self._login_url}{mfa.tenant_path}/{_MFA_API}/verify"
+                f"?tx={mfa.trans_id}&p={mfa.policy}",
+                data=body.encode("utf-8"),
+                headers={
+                    "X-CSRF-TOKEN": mfa.csrf,
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Origin": self._login_url,
+                    "Referer": mfa.referer,
+                    "Cookie": self._cookie_str(),
+                },
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                _collect_cookies(resp, self._cookies)
+                text = await resp.text()
+        except aiohttp.ClientError as err:
+            raise PacificPowerConnectionError(
+                "Failed to connect to utility portal"
+            ) from err
+        try:
+            answer = json.loads(text)
+        except json.JSONDecodeError as err:
+            raise PacificPowerAuthError("Unexpected verification response") from err
+        return answer if isinstance(answer, dict) else {}
+
+    async def async_request_mfa_code(self) -> None:
+        """Have the portal text a verification code to the phone on file.
+
+        Call after ``async_login`` raised ``PacificPowerMfaRequired``. Calling
+        it again sends a fresh code.
+        """
+        if self._mfa is None:
+            raise PacificPowerAuthError("No verification is pending")
+        answer = await self._mfa_verify(
+            f"request_type=VERIFICATION_REQUEST&auth_type={_MFA_SMS}"
+            f"&id={self._mfa.phone_id}"
+        )
+        if str(answer.get("status")) != _MFA_STATUS_OK:
+            raise PacificPowerAuthError(
+                f"Could not send a verification code: {answer.get('message', '')}"
+            )
+
+    async def async_submit_mfa_code(self, code: str) -> None:
+        """Check the code and finish the login on this client."""
+        if self._mfa is None:
+            raise PacificPowerAuthError("No verification is pending")
+        mfa = self._mfa
+        answer = await self._mfa_verify(
+            "request_type=VALIDATION_REQUEST"
+            f"&verification_code={quote(code.strip(), safe='')}"
+        )
+        if str(answer.get("status")) != _MFA_STATUS_OK:
+            mfa.attempts_left -= 1
+            # B2C answers 449 for a wrong code and for hitting its retry limit.
+            raise PacificPowerInvalidCode(
+                str(answer.get("message") or "Incorrect verification code"),
+                mfa.attempts_left,
+            )
+        try:
+            await self._follow_redirects(
+                f"{self._login_url}{mfa.tenant_path}"
+                f"/api/{_MFA_API}/confirmed"
+                f"?csrf_token={mfa.csrf}&tx={mfa.trans_id}&p={mfa.policy}"
+            )
+        except aiohttp.ClientError as err:
+            raise PacificPowerConnectionError(
+                "Failed to connect to utility portal"
+            ) from err
+        self._mfa = None
 
     # -- Internal: encrypted API calls --
 

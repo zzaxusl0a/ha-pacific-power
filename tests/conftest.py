@@ -62,6 +62,9 @@ class _DataUpdateCoordinator:
     async def async_config_entry_first_refresh(self):
         self.data = await self._async_update_data()
 
+    def async_set_updated_data(self, data):
+        self.data = data
+
 
 class _CoordinatorEntity:
     def __class_getitem__(cls, item):
