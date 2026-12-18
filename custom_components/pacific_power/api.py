@@ -4,6 +4,13 @@ Authenticates via Azure AD B2C, performs an RSA/AES key exchange with the
 portal's /idm/handshake endpoint, then makes encrypted API calls using
 RSASSA-PKCS1-v1_5 signatures and AES-256-GCM encryption — the same
 protocol the portal's Angular app uses.
+
+Trust boundary: the portal is a remote web service and is treated as
+untrusted. Every request carries the session cookies, and whoever holds
+those can act on the account, so the client never sends them anywhere but
+the utility's own hosts over HTTPS. Replies are size-capped before they're
+parsed, and numbers and dates in them are checked before they reach the
+recorder. The checks below that say "untrusted" exist for that reason.
 """
 
 from __future__ import annotations
@@ -158,7 +165,13 @@ def _optional_float(value: object) -> float | None:
 
 
 async def _read_text(resp: aiohttp.ClientResponse) -> str:
-    """Read a response body, refusing one over ``_MAX_RESPONSE_BYTES``."""
+    """Read a response body, refusing one over ``_MAX_RESPONSE_BYTES``.
+
+    Used in place of ``resp.text()`` everywhere: that reads the whole body
+    first, so an untrusted reply could grow without limit in memory. The
+    cap is checked both on the declared Content-Length and while streaming,
+    since a chunked reply declares none.
+    """
     length = resp.content_length
     if length is not None and length > _MAX_RESPONSE_BYTES:
         raise PacificPowerApiError(f"Response too large: {length} bytes")
@@ -367,6 +380,9 @@ class PacificPowerApi:
             if resp.get("response")
             else []
         )
+        # Untrusted input: a reading that can't be used is skipped rather than
+        # failing the whole fetch, and the fields are coerced to the types the
+        # coordinator expects.
         readings: list[HourlyUsage] = []
         for item in items:
             if "readDate" not in item or "readTime" not in item:
@@ -418,6 +434,7 @@ class PacificPowerApi:
             .get("dailyUsageList", {})
             .get("usgHistoryLineItem", [])
         )
+        # Untrusted input, handled as in async_get_hourly_usage.
         readings: list[DailyUsage] = []
         for item in items:
             if "usagePeriodEndDate" not in item:
@@ -480,6 +497,10 @@ class PacificPowerApi:
                 raise PacificPowerConnectionError(f"Key exchange failed: {resp.status}")
             encrypted_aes = await _read_text(resp)
 
+        # The reply is untrusted: a body that isn't valid base64 or OAEP
+        # ciphertext must surface as a connection error, not a raw ValueError,
+        # and a key of the wrong length would make every later AES call fail
+        # in a less obvious place.
         try:
             self._aes_key = enc_key.decrypt(
                 base64.b64decode(encrypted_aes),
@@ -495,7 +516,12 @@ class PacificPowerApi:
             raise PacificPowerConnectionError("Key exchange returned a bad key")
 
     def _check_url(self, url: str) -> str:
-        """Return the URL if it points at one of the utility's hosts over TLS."""
+        """Return the URL if it points at one of the utility's hosts over TLS.
+
+        Every URL built from a redirect or from the login page's text passes
+        through here before a request is made, because each request sends
+        the session cookies and the login step sends the password.
+        """
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.hostname not in self._hosts:
             raise PacificPowerConnectionError(

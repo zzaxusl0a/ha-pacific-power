@@ -148,6 +148,11 @@ def _reading_start(
 
 
 def _usable_kwh(kwh: float) -> bool:
+    """Whether a usage figure may go into the recorder.
+
+    The portal's numbers aren't trusted: a negative, NaN or infinite value
+    would corrupt the cumulative sum, which can't be undone from the UI.
+    """
     return math.isfinite(kwh) and kwh >= 0
 
 
@@ -357,6 +362,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             except ValueError:
                 _LOGGER.debug("Skipping reading with unusable time %r", reading.time)
                 continue
+            # Hour-ending runs 01:00 to 24:00; anything else is a bad reading.
             if not 0 <= hour <= 24:
                 continue
             start_dt = _reading_start(reading.date, hour - 1, tz, now)
