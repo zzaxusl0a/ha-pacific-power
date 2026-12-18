@@ -171,6 +171,43 @@ If your account sends a verification code by text message when you log in, the i
 
 Setup takes one code to find your account. The first sync after setup takes another, and fills in the last 90 days, which is about all the hourly history the utility keeps.
 
+### Syncing from a dashboard
+
+Accounts that sync by hand also get three entities, so the whole sync can be done from a dashboard without opening Settings:
+
+| Entity | What it does |
+|---|---|
+| **Request verification code** (button) | Signs in and has the utility text you a code |
+| **Verification code** (text) | Where you type the code; masked, cleared once it's used |
+| **Sync now** (button) | Submits the code and imports everything new |
+| **Sync status** (sensor) | Where the sync stands: *Code sent*, *Syncing*, *Synced*, *Invalid code* and so on, with the phone and attempts left as attributes |
+
+Press **Request verification code**, type the code from the text message, press **Sync now**. A failed step shows a message on the dashboard. A signed-in login waits up to ten minutes for its code before it's dropped; press **Request verification code** again to get a new one.
+
+A card for it, with the entity IDs the integration creates for a Pacific Power service at `123 Main St`:
+
+```yaml
+type: entities
+title: Pacific Power sync
+entities:
+  - entity: sensor.pacific_power_123_main_st_sync_status
+  - entity: button.pacific_power_123_main_st_request_verification_code
+  - entity: text.pacific_power_123_main_st_verification_code
+  - entity: button.pacific_power_123_main_st_sync_now
+  - entity: sensor.pacific_power_123_main_st_last_data_received
+```
+
+The Energy Dashboard itself can't hold extra cards, but its cards can go on any dashboard next to this one.
+
+The code is single-use and expires within minutes, but Home Assistant records the text entity's state like any other. To keep codes out of the recorder's history, exclude the entity in `configuration.yaml`:
+
+```yaml
+recorder:
+  exclude:
+    entities:
+      - text.pacific_power_123_main_st_verification_code
+```
+
 Between syncs the two diagnostic sensors show the age of the data, and the Energy Dashboard keeps what was imported. If you'd rather not text a code at all, the utility's portal lets you turn MFA off, and the integration then refreshes by itself.
 
 An account that turns MFA on later fails its next automatic refresh and asks you to re-authenticate. Enter your password there and the integration switches itself to manual syncs, keeping your history.

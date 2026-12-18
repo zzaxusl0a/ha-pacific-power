@@ -143,6 +143,30 @@
     },
     "api_error": {
       "message": "Error communicating with the utility portal: {error}"
+    },
+    "sync_no_code": {
+      "message": "Press Request verification code first, then enter the code and press Sync now."
+    },
+    "sync_invalid_code": {
+      "message": "That verification code was not accepted. Check the text message and try again."
+    },
+    "sync_too_many_attempts": {
+      "message": "Too many incorrect verification codes. Request a new code to start again."
+    },
+    "sync_expired": {
+      "message": "The verification code timed out. Request a new code to start again."
+    },
+    "sync_send_failed": {
+      "message": "The utility couldn't send a verification code. Try again in a moment."
+    },
+    "sync_cannot_connect": {
+      "message": "Unable to connect to the utility portal. Please try again later."
+    },
+    "sync_invalid_auth": {
+      "message": "Sign-in failed. Check your credentials under Reconfigure."
+    },
+    "sync_failed": {
+      "message": "The sync failed: {error}"
     }
   },
   "entity": {
@@ -152,6 +176,48 @@
       },
       "last_updated": {
         "name": "Last updated"
+      },
+      "sync_status": {
+        "name": "Sync status",
+        "state": {
+          "idle": "Idle",
+          "code_sent": "Code sent",
+          "syncing": "Syncing",
+          "synced": "Synced",
+          "no_data": "No new data",
+          "no_code": "No code requested",
+          "invalid_code": "Invalid code",
+          "too_many_attempts": "Too many attempts",
+          "expired": "Code expired",
+          "send_failed": "Code not sent",
+          "cannot_connect": "Cannot connect",
+          "invalid_auth": "Sign-in failed",
+          "failed": "Sync failed"
+        },
+        "state_attributes": {
+          "phone": {
+            "name": "Phone"
+          },
+          "attempts_left": {
+            "name": "Attempts left"
+          },
+          "error": {
+            "name": "Error"
+          }
+        }
+      }
+    },
+    "button": {
+      "request_code": {
+        "name": "Request verification code"
+      },
+      "sync": {
+        "name": "Sync now"
+      }
+    },
+    "text": {
+      "verification_code": {
+        "name": "Verification code"
       }
     }
   }

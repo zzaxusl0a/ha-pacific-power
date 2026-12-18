@@ -222,6 +222,11 @@ class PacificPowerApi:
         """The masked number the verification code goes to, e.g. XXX-XXX-1234."""
         return self._mfa.masked_number if self._mfa else ""
 
+    @property
+    def mfa_attempts_left(self) -> int:
+        """How many more wrong codes the portal will take before locking out."""
+        return self._mfa.attempts_left if self._mfa else 0
+
     async def async_start(self) -> None:
         """Create the HTTP session."""
         self._session = aiohttp.ClientSession(

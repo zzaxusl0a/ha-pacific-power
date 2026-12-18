@@ -23,8 +23,15 @@ class TestParallelUpdates:
 
 
 class TestSensorDescriptions:
-    def test_two_descriptions(self):
-        assert len(SENSOR_DESCRIPTIONS) == 2
+    def test_three_descriptions(self):
+        assert len(SENSOR_DESCRIPTIONS) == 3
+
+    def test_sync_status_is_mfa_only(self):
+        desc = SENSOR_DESCRIPTIONS[2]
+        assert desc.key == "sync_status"
+        assert desc.device_class == "enum"
+        assert desc.mfa_only is True
+        assert "code_sent" in desc.options
 
     def test_last_data_received(self):
         desc = SENSOR_DESCRIPTIONS[0]
@@ -57,13 +64,15 @@ class TestPacificPowerSensor:
         coordinator = MagicMock()
         coordinator.data = data
         desc = description or SENSOR_DESCRIPTIONS[0]
-        return PacificPowerSensor(
-            coordinator=coordinator,
-            description=desc,
-            account_key="12345_001",
-            account_data=data,
-            device_name=f"{utility_name} 123 Main St",
-        )
+        entry = MagicMock()
+        entry.runtime_data = coordinator
+        utility = "pacific_power" if utility_name == "Pacific Power" else "rocky_mountain_power"
+        entry.data = {
+            "utility": utility,
+            "customer_idn": "12345",
+            "account_sequence": "001",
+        }
+        return PacificPowerSensor(entry, desc)
 
     def test_unique_id(self):
         sensor = self._make_sensor()
@@ -138,6 +147,37 @@ class TestAsyncSetupEntry:
         assert len(entities) == 2
         assert entities[0]._attr_unique_id == "12345_001_last_data_received"
         assert entities[1]._attr_unique_id == "12345_001_last_updated"
+
+    @pytest.mark.asyncio
+    async def test_mfa_entry_gets_sync_status(self):
+        account = AccountInfo(
+            customer_idn="12345",
+            account_sequence="001",
+            agreement_sequence="01",
+            address="123 Main St",
+        )
+        coordinator = MagicMock()
+        coordinator.data = PacificPowerData(
+            account=account, last_data_received=None, last_updated=None
+        )
+        entry = MagicMock()
+        entry.runtime_data = coordinator
+        entry.data = {
+            "utility": "pacific_power",
+            "customer_idn": "12345",
+            "account_sequence": "001",
+            "mfa": True,
+        }
+        add_entities = MagicMock()
+        await async_setup_entry(MagicMock(), entry, add_entities)
+        entities = add_entities.call_args[0][0]
+        assert [e._attr_unique_id for e in entities] == [
+            "12345_001_last_data_received",
+            "12345_001_last_updated",
+            "12345_001_sync_status",
+        ]
+        assert entities[2].native_value == "idle"
+        assert entities[2].extra_state_attributes == {}
 
     @pytest.mark.asyncio
     async def test_rocky_mountain_utility(self):

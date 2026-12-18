@@ -16,9 +16,8 @@ from custom_components.pacific_power import (
 
 
 class TestPlatforms:
-    def test_sensor_only(self):
-        assert len(PLATFORMS) == 1
-        assert PLATFORMS[0] == "sensor"
+    def test_platforms(self):
+        assert PLATFORMS == ["button", "sensor", "text"]
 
 
 class TestAsyncSetupEntry:

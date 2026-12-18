@@ -1,10 +1,11 @@
-"""Diagnostic sensors for Pacific Power integration."""
+"""Sensors for the Pacific Power integration."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -13,23 +14,15 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import (
-    CONF_SERVICE_LABEL,
-    CONF_UTILITY,
-    DOMAIN,
-    UTILITY_DOMAINS,
-    UTILITY_PACIFIC_POWER,
-)
+from .const import CONF_MFA
 from .coordinator import (
+    SYNC_PHASES,
     PacificPowerConfigEntry,
-    PacificPowerCoordinator,
     PacificPowerData,
-    entry_stat_key,
 )
+from .entity import PacificPowerEntity
 
 PARALLEL_UPDATES = 0
 
@@ -38,7 +31,20 @@ PARALLEL_UPDATES = 0
 class PacificPowerSensorDescription(SensorEntityDescription):
     """Describe a Pacific Power sensor."""
 
-    value_fn: Callable[[PacificPowerData], datetime | None]
+    value_fn: Callable[[PacificPowerData], datetime | str | None]
+    attributes_fn: Callable[[PacificPowerData], dict[str, Any]] | None = None
+    mfa_only: bool = False
+
+
+def _sync_attributes(data: PacificPowerData) -> dict[str, Any]:
+    attrs: dict[str, Any] = {}
+    if data.sync_phone:
+        attrs["phone"] = data.sync_phone
+    if data.sync_attempts_left is not None:
+        attrs["attempts_left"] = data.sync_attempts_left
+    if data.sync_error:
+        attrs["error"] = data.sync_error
+    return attrs
 
 
 SENSOR_DESCRIPTIONS: tuple[PacificPowerSensorDescription, ...] = (
@@ -56,6 +62,16 @@ SENSOR_DESCRIPTIONS: tuple[PacificPowerSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda data: data.last_updated,
     ),
+    # Where a dashboard-driven sync stands; only accounts that sync by hand.
+    PacificPowerSensorDescription(
+        key="sync_status",
+        translation_key="sync_status",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(SYNC_PHASES),
+        value_fn=lambda data: data.sync_phase,
+        attributes_fn=_sync_attributes,
+        mfa_only=True,
+    ),
 )
 
 
@@ -65,58 +81,32 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Pacific Power sensors."""
-    coordinator = entry.runtime_data
-    data = coordinator.data
-    account_key = entry_stat_key(entry)
-    service = entry.data.get(CONF_SERVICE_LABEL)
-    place = f"{data.account.address} {service}" if service else data.account.address
-    utility = entry.data.get(CONF_UTILITY, UTILITY_PACIFIC_POWER)
-    utility_name = UTILITY_DOMAINS[utility]["name"]
-
-    entities: list[PacificPowerSensor] = []
-    for description in SENSOR_DESCRIPTIONS:
-        entities.append(
-            PacificPowerSensor(
-                coordinator=coordinator,
-                description=description,
-                account_key=account_key,
-                account_data=data,
-                device_name=f"{utility_name} {place}",
-            )
-        )
-
-    async_add_entities(entities)
+    mfa = bool(entry.data.get(CONF_MFA))
+    async_add_entities(
+        [
+            PacificPowerSensor(entry, description)
+            for description in SENSOR_DESCRIPTIONS
+            if mfa or not description.mfa_only
+        ]
+    )
 
 
-class PacificPowerSensor(CoordinatorEntity[PacificPowerCoordinator], SensorEntity):
-    """A diagnostic sensor for Pacific Power."""
+class PacificPowerSensor(PacificPowerEntity, SensorEntity):
+    """A sensor for Pacific Power."""
 
     entity_description: PacificPowerSensorDescription
-    _attr_has_entity_name = True
-
-    def __init__(
-        self,
-        coordinator: PacificPowerCoordinator,
-        description: PacificPowerSensorDescription,
-        account_key: str,
-        account_data: PacificPowerData,
-        device_name: str,
-    ) -> None:
-        super().__init__(coordinator)
-        self.entity_description = description
-        self._account_key = account_key
-        self._attr_unique_id = f"{account_key}_{description.key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, account_key)},
-            name=device_name,
-            manufacturer="PacifiCorp",
-            model="Energy Usage",
-            entry_type=DeviceEntryType.SERVICE,
-        )
 
     @property
-    def native_value(self) -> datetime | None:
+    def native_value(self) -> datetime | str | None:
         """Return the sensor value."""
         if self.coordinator.data:
             return self.entity_description.value_fn(self.coordinator.data)
         return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return details of the sync, for the status sensor."""
+        fn = self.entity_description.attributes_fn
+        if fn is None or not self.coordinator.data:
+            return None
+        return fn(self.coordinator.data)

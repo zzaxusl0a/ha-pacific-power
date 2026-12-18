@@ -65,6 +65,9 @@ class _DataUpdateCoordinator:
     def async_set_updated_data(self, data):
         self.data = data
 
+    async def async_shutdown(self):
+        pass
+
 
 class _CoordinatorEntity:
     def __class_getitem__(cls, item):
@@ -92,6 +95,28 @@ class _SensorEntity:
     pass
 
 
+class _ButtonEntity:
+    pass
+
+
+class _TextEntity:
+    def async_write_ha_state(self):
+        pass
+
+
+class _TextMode:
+    TEXT = "text"
+    PASSWORD = "password"
+
+
+class _HomeAssistantError(Exception):
+    def __init__(self, *a, **kw):
+        self.translation_domain = kw.get("translation_domain")
+        self.translation_key = kw.get("translation_key")
+        self.translation_placeholders = kw.get("translation_placeholders")
+        super().__init__(*a)
+
+
 from dataclasses import dataclass as _dc
 
 
@@ -102,10 +127,32 @@ class _SensorEntityDescription:
     device_class: str | None = None
     entity_category: str | None = None
     name: str | None = None
+    options: list[str] | None = None
+
+
+@_dc(frozen=True)
+class _ButtonEntityDescription:
+    key: str = ""
+    translation_key: str | None = None
+    entity_category: str | None = None
+    name: str | None = None
+
+
+@_dc(frozen=True)
+class _TextEntityDescription:
+    key: str = ""
+    translation_key: str | None = None
+    entity_category: str | None = None
+    name: str | None = None
+    mode: str = "text"
+    native_min: int = 0
+    native_max: int = 100
+    pattern: str | None = None
 
 
 class _SensorDeviceClass:
     TIMESTAMP = "timestamp"
+    ENUM = "enum"
 
 
 class _EntityCategory:
@@ -117,7 +164,9 @@ class _DeviceEntryType:
 
 
 class _Platform:
+    BUTTON = "button"
     SENSOR = "sensor"
+    TEXT = "text"
 
 
 class _UnitOfEnergy:
@@ -174,7 +223,7 @@ _mod("homeassistant.data_entry_flow")
 _mod("homeassistant.exceptions",
      ConfigEntryAuthFailed=_ConfigEntryAuthFailed,
      ConfigEntryError=Exception, ConfigEntryNotReady=Exception,
-     HomeAssistantError=Exception)
+     HomeAssistantError=_HomeAssistantError)
 
 # homeassistant.components
 _mod("homeassistant.components")
@@ -192,6 +241,12 @@ _mod("homeassistant.components.recorder.history",
 _mod("homeassistant.components.sensor",
      SensorDeviceClass=_SensorDeviceClass, SensorEntity=_SensorEntity,
      SensorEntityDescription=_SensorEntityDescription)
+_mod("homeassistant.components.button",
+     ButtonEntity=_ButtonEntity,
+     ButtonEntityDescription=_ButtonEntityDescription)
+_mod("homeassistant.components.text",
+     TextEntity=_TextEntity, TextEntityDescription=_TextEntityDescription,
+     TextMode=_TextMode)
 _mod("homeassistant.components.diagnostics",
      async_redact_data=_fake_redact)
 
@@ -217,6 +272,7 @@ class _EntitySelector:
 
 _mod("homeassistant.helpers.selector",
      EntitySelector=_EntitySelector, EntitySelectorConfig=_EntitySelectorConfig)
+_mod("homeassistant.helpers.entity", EntityDescription=_SensorEntityDescription)
 _mod("homeassistant.helpers.entity_platform",
      AddEntitiesCallback=MagicMock)
 _mod("homeassistant.helpers.issue_registry",

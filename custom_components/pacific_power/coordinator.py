@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -44,6 +45,8 @@ from .api import (
     PacificPowerApiError,
     PacificPowerAuthError,
     PacificPowerConnectionError,
+    PacificPowerInvalidCode,
+    PacificPowerMfaRequired,
 )
 from .const import (
     CONF_ACCOUNT_SEQUENCE,
@@ -81,6 +84,53 @@ MAX_DAILY_DAYS = 366
 # become the newest statistic and every later refresh would start after today.
 FUTURE_SLACK = timedelta(days=1)
 CONSECUTIVE_FAILURES_FOR_REPAIR = 3
+# How long a dashboard-started login waits for its verification code before
+# the signed-in client (and its session cookies) is dropped.
+PENDING_LOGIN_TIMEOUT = timedelta(minutes=10)
+
+# Phases of a sync run from the dashboard entities, shown by the sync status
+# sensor. Each is a state of the ``sync_status`` enum in strings.json.
+SYNC_IDLE = "idle"
+SYNC_CODE_SENT = "code_sent"
+SYNC_SYNCING = "syncing"
+SYNC_SYNCED = "synced"
+SYNC_NO_DATA = "no_data"
+SYNC_NO_CODE = "no_code"
+SYNC_INVALID_CODE = "invalid_code"
+SYNC_TOO_MANY_ATTEMPTS = "too_many_attempts"
+SYNC_EXPIRED = "expired"
+SYNC_SEND_FAILED = "send_failed"
+SYNC_CANNOT_CONNECT = "cannot_connect"
+SYNC_INVALID_AUTH = "invalid_auth"
+SYNC_FAILED = "failed"
+SYNC_PHASES = (
+    SYNC_IDLE,
+    SYNC_CODE_SENT,
+    SYNC_SYNCING,
+    SYNC_SYNCED,
+    SYNC_NO_DATA,
+    SYNC_NO_CODE,
+    SYNC_INVALID_CODE,
+    SYNC_TOO_MANY_ATTEMPTS,
+    SYNC_EXPIRED,
+    SYNC_SEND_FAILED,
+    SYNC_CANNOT_CONNECT,
+    SYNC_INVALID_AUTH,
+    SYNC_FAILED,
+)
+# Phases in which pressing Sync can't do anything useful.
+_SYNC_ERROR_PHASES = frozenset(
+    {
+        SYNC_NO_CODE,
+        SYNC_INVALID_CODE,
+        SYNC_TOO_MANY_ATTEMPTS,
+        SYNC_EXPIRED,
+        SYNC_SEND_FAILED,
+        SYNC_CANNOT_CONNECT,
+        SYNC_INVALID_AUTH,
+        SYNC_FAILED,
+    }
+)
 # A price change scheduled for the top of the hour lands a moment after it,
 # so look up the price this long after each reading starts.
 PRICE_GRACE = timedelta(minutes=1)
@@ -98,6 +148,11 @@ class PacificPowerData:
     last_data_received: datetime | None
     # None until the first sync of an account that's synced by hand.
     last_updated: datetime | None
+    # State of a sync driven from the dashboard entities (MFA accounts).
+    sync_phase: str = SYNC_IDLE
+    sync_phone: str = ""
+    sync_attempts_left: int | None = None
+    sync_error: str = ""
 
 
 def _slugify(value: str) -> str:
@@ -174,6 +229,15 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         self._entry = entry
         self._last_data_received: datetime | None = None
         self._last_sync: datetime | None = None
+        # A login started from the dashboard that's waiting for its code.
+        self._pending_api: PacificPowerApi | None = None
+        self._pending_timer: asyncio.TimerHandle | None = None
+        self._pending_lock = asyncio.Lock()
+        self._sync_phase: str = SYNC_IDLE
+        self._sync_phone: str = ""
+        self._sync_attempts_left: int | None = None
+        self._sync_error: str = ""
+        self.pending_code: str = ""
         self._consecutive_failures: int = 0
         self._account = AccountInfo(
             customer_idn=entry.data[CONF_CUSTOMER_IDN],
@@ -271,7 +335,192 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             account=self._account,
             last_data_received=self._last_data_received,
             last_updated=last_updated,
+            sync_phase=self._sync_phase,
+            sync_phone=self._sync_phone,
+            sync_attempts_left=self._sync_attempts_left,
+            sync_error=self._sync_error,
         )
+
+    # -- Syncing from the dashboard (MFA accounts) --
+    #
+    # The options flow asks for the code in a form. Dashboards can't show a
+    # form, so these methods split the same job across entities: a button
+    # that logs in and has the code texted, a text entity for the code, and
+    # a button that submits it and syncs. Between the two presses the
+    # signed-in client waits here, as it waits in the options flow between
+    # its two steps, and is dropped after PENDING_LOGIN_TIMEOUT.
+
+    @property
+    def sync_phase(self) -> str:
+        """The current phase of a dashboard-driven sync."""
+        return self._sync_phase
+
+    @property
+    def sync_error_message(self) -> str:
+        """Detail for the last failure, if the portal gave any."""
+        return self._sync_error
+
+    def _set_sync_phase(
+        self, phase: str, *, attempts_left: int | None = None, error: str = ""
+    ) -> None:
+        self._sync_phase = phase
+        self._sync_attempts_left = attempts_left
+        self._sync_error = error
+        self.async_set_updated_data(self._data(self._last_sync))
+
+    async def async_request_code(self) -> str:
+        """Log in and have the portal text a verification code.
+
+        Returns the resulting phase: ``code_sent`` when a code is on its
+        way, ``synced``/``no_data`` when the account turned out not to need
+        one, or an error phase.
+        """
+        async with self._pending_lock:
+            await self._async_drop_pending()
+            api = PacificPowerApi(
+                username=self._entry.data[CONF_USERNAME],
+                password=self._entry.data[CONF_PASSWORD],
+                utility=self._entry.data.get(CONF_UTILITY, UTILITY_PACIFIC_POWER),
+            )
+            try:
+                await api.async_start()
+                await api.async_login()
+            except PacificPowerMfaRequired:
+                try:
+                    await api.async_request_mfa_code()
+                except PacificPowerConnectionError:
+                    await api.async_stop()
+                    self._set_sync_phase(SYNC_CANNOT_CONNECT)
+                except PacificPowerAuthError:
+                    await api.async_stop()
+                    self._set_sync_phase(SYNC_SEND_FAILED)
+                else:
+                    self._pending_api = api
+                    self._sync_phone = api.mfa_phone
+                    self.pending_code = ""
+                    self._pending_timer = self.hass.loop.call_later(
+                        PENDING_LOGIN_TIMEOUT.total_seconds(), self._expire_pending
+                    )
+                    self._set_sync_phase(
+                        SYNC_CODE_SENT, attempts_left=api.mfa_attempts_left
+                    )
+                return self._sync_phase
+            except PacificPowerAuthError:
+                await api.async_stop()
+                self._set_sync_phase(SYNC_INVALID_AUTH)
+                return self._sync_phase
+            except PacificPowerConnectionError:
+                await api.async_stop()
+                self._set_sync_phase(SYNC_CANNOT_CONNECT)
+                return self._sync_phase
+            except Exception:
+                _LOGGER.exception("Unexpected error logging in for a sync")
+                await api.async_stop()
+                self._set_sync_phase(SYNC_FAILED)
+                return self._sync_phase
+            # No code was asked for (MFA was turned off): the login is enough.
+            return await self._async_sync_with(api)
+
+    async def async_submit_code(self) -> str:
+        """Submit the code in ``pending_code`` and sync. Returns the phase."""
+        async with self._pending_lock:
+            api = self._pending_api
+            code = self.pending_code.strip()
+            if api is None:
+                phase = SYNC_NO_CODE
+                if self._sync_phase == SYNC_EXPIRED:
+                    phase = SYNC_EXPIRED
+                self._set_sync_phase(phase)
+                return phase
+            if not code:
+                self._set_sync_phase(
+                    SYNC_INVALID_CODE, attempts_left=self._sync_attempts_left
+                )
+                return SYNC_INVALID_CODE
+            try:
+                await api.async_submit_mfa_code(code)
+            except PacificPowerInvalidCode as err:
+                self.pending_code = ""
+                if err.attempts_left <= 0:
+                    await self._async_drop_pending()
+                    self._set_sync_phase(SYNC_TOO_MANY_ATTEMPTS)
+                else:
+                    self._set_sync_phase(
+                        SYNC_INVALID_CODE, attempts_left=err.attempts_left
+                    )
+                return self._sync_phase
+            except PacificPowerConnectionError:
+                await self._async_drop_pending()
+                self._set_sync_phase(SYNC_CANNOT_CONNECT)
+                return self._sync_phase
+            except PacificPowerAuthError:
+                await self._async_drop_pending()
+                self._set_sync_phase(SYNC_INVALID_AUTH)
+                return self._sync_phase
+            except Exception:
+                _LOGGER.exception("Unexpected error submitting a verification code")
+                await self._async_drop_pending()
+                self._set_sync_phase(SYNC_FAILED)
+                return self._sync_phase
+            # The client is signed in: it's no longer pending, and the code
+            # is spent either way.
+            self._pending_api = None
+            self._cancel_pending_timer()
+            self.pending_code = ""
+            return await self._async_sync_with(api)
+
+    async def _async_sync_with(self, api: PacificPowerApi) -> str:
+        """Run the sync through a signed-in client, then close it."""
+        self._set_sync_phase(SYNC_SYNCING)
+        try:
+            through = await self.async_manual_sync(api)
+        except PacificPowerConnectionError:
+            self._set_sync_phase(SYNC_CANNOT_CONNECT)
+        except PacificPowerAuthError:
+            self._set_sync_phase(SYNC_INVALID_AUTH)
+        except PacificPowerApiError as err:
+            self._set_sync_phase(SYNC_FAILED, error=str(err))
+        except Exception:
+            _LOGGER.exception("Unexpected error during sync")
+            self._set_sync_phase(SYNC_FAILED)
+        else:
+            self._set_sync_phase(SYNC_SYNCED if through else SYNC_NO_DATA)
+        finally:
+            await api.async_stop()
+        return self._sync_phase
+
+    def sync_phase_is_error(self, phase: str) -> bool:
+        """Whether a phase means the last press didn't get its job done."""
+        return phase in _SYNC_ERROR_PHASES
+
+    def _cancel_pending_timer(self) -> None:
+        if self._pending_timer is not None:
+            self._pending_timer.cancel()
+            self._pending_timer = None
+
+    async def _async_drop_pending(self) -> None:
+        self._cancel_pending_timer()
+        api, self._pending_api = self._pending_api, None
+        self.pending_code = ""
+        if api is not None:
+            await api.async_stop()
+
+    def _expire_pending(self) -> None:
+        """Drop a login whose code never came (runs from the event loop)."""
+        self._pending_timer = None
+        self.hass.async_create_task(self._async_expire_pending())
+
+    async def _async_expire_pending(self) -> None:
+        async with self._pending_lock:
+            if self._pending_api is None:
+                return
+            await self._async_drop_pending()
+            self._set_sync_phase(SYNC_EXPIRED)
+
+    async def async_shutdown(self) -> None:
+        """Drop any pending login when the entry unloads."""
+        await self._async_drop_pending()
+        await super().async_shutdown()
 
     def _match_account(self, accounts: list[AccountInfo]) -> None:
         """Find this entry's service among the discovered ones.

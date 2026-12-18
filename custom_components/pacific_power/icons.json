@@ -6,6 +6,30 @@
       },
       "last_updated": {
         "default": "mdi:update"
+      },
+      "sync_status": {
+        "default": "mdi:cloud-sync-outline",
+        "state": {
+          "synced": "mdi:cloud-check",
+          "syncing": "mdi:cloud-sync",
+          "code_sent": "mdi:message-text-lock",
+          "invalid_code": "mdi:cloud-alert",
+          "failed": "mdi:cloud-alert",
+          "cannot_connect": "mdi:cloud-off"
+        }
+      }
+    },
+    "button": {
+      "request_code": {
+        "default": "mdi:message-text-lock"
+      },
+      "sync": {
+        "default": "mdi:cloud-sync"
+      }
+    },
+    "text": {
+      "verification_code": {
+        "default": "mdi:form-textbox-password"
       }
     }
   }

@@ -19,7 +19,7 @@ from .coordinator import PacificPowerConfigEntry, PacificPowerCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.SENSOR, Platform.TEXT]
 
 
 async def async_setup_entry(
