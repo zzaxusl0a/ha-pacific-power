@@ -92,6 +92,7 @@ PENDING_LOGIN_TIMEOUT = timedelta(minutes=10)
 # sensor. Each is a state of the ``sync_status`` enum in strings.json.
 SYNC_IDLE = "idle"
 SYNC_CODE_SENT = "code_sent"
+SYNC_CODE_ENTERED = "code_entered"
 SYNC_SYNCING = "syncing"
 SYNC_SYNCED = "synced"
 SYNC_NO_DATA = "no_data"
@@ -106,6 +107,7 @@ SYNC_FAILED = "failed"
 SYNC_PHASES = (
     SYNC_IDLE,
     SYNC_CODE_SENT,
+    SYNC_CODE_ENTERED,
     SYNC_SYNCING,
     SYNC_SYNCED,
     SYNC_NO_DATA,
@@ -237,7 +239,9 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         self._sync_phone: str = ""
         self._sync_attempts_left: int | None = None
         self._sync_error: str = ""
-        self.pending_code: str = ""
+        # The code typed into the text entity, waiting for the Sync button.
+        # Kept here, never as entity state, so it's not recorded anywhere.
+        self._pending_code: str = ""
         self._consecutive_failures: int = 0
         self._account = AccountInfo(
             customer_idn=entry.data[CONF_CUSTOMER_IDN],
@@ -356,6 +360,19 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         return self._sync_phase
 
     @property
+    def pending_code(self) -> str:
+        """The code waiting to be submitted."""
+        return self._pending_code
+
+    def set_pending_code(self, code: str) -> None:
+        """Hold a typed code, and say so on the status sensor."""
+        self._pending_code = code.strip()
+        if self._pending_code and self._pending_api is not None:
+            self._set_sync_phase(
+                SYNC_CODE_ENTERED, attempts_left=self._sync_attempts_left
+            )
+
+    @property
     def sync_error_message(self) -> str:
         """Detail for the last failure, if the portal gave any."""
         return self._sync_error
@@ -397,7 +414,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
                 else:
                     self._pending_api = api
                     self._sync_phone = api.mfa_phone
-                    self.pending_code = ""
+                    self._pending_code = ""
                     self._pending_timer = self.hass.loop.call_later(
                         PENDING_LOGIN_TIMEOUT.total_seconds(), self._expire_pending
                     )
@@ -425,7 +442,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         """Submit the code in ``pending_code`` and sync. Returns the phase."""
         async with self._pending_lock:
             api = self._pending_api
-            code = self.pending_code.strip()
+            code = self._pending_code
             if api is None:
                 phase = SYNC_NO_CODE
                 if self._sync_phase == SYNC_EXPIRED:
@@ -440,7 +457,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             try:
                 await api.async_submit_mfa_code(code)
             except PacificPowerInvalidCode as err:
-                self.pending_code = ""
+                self._pending_code = ""
                 if err.attempts_left <= 0:
                     await self._async_drop_pending()
                     self._set_sync_phase(SYNC_TOO_MANY_ATTEMPTS)
@@ -466,7 +483,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             # is spent either way.
             self._pending_api = None
             self._cancel_pending_timer()
-            self.pending_code = ""
+            self._pending_code = ""
             return await self._async_sync_with(api)
 
     async def _async_sync_with(self, api: PacificPowerApi) -> str:
@@ -501,7 +518,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
     async def _async_drop_pending(self) -> None:
         self._cancel_pending_timer()
         api, self._pending_api = self._pending_api, None
-        self.pending_code = ""
+        self._pending_code = ""
         if api is not None:
             await api.async_stop()
 

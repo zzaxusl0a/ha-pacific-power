@@ -25,6 +25,7 @@ from custom_components.pacific_power.const import CONF_MFA
 from custom_components.pacific_power.coordinator import (
     PENDING_LOGIN_TIMEOUT,
     SYNC_CANNOT_CONNECT,
+    SYNC_CODE_ENTERED,
     SYNC_CODE_SENT,
     SYNC_EXPIRED,
     SYNC_FAILED,
@@ -115,7 +116,7 @@ class TestRequestCode:
         first, second = _mfa_api(), _mfa_api()
         with patch(f"{COORD}.PacificPowerApi", side_effect=[first, second]):
             await coord.async_request_code()
-            coord.pending_code = "111111"
+            coord.set_pending_code("111111")
             await coord.async_request_code()
         first.async_stop.assert_awaited_once()
         second.async_stop.assert_not_awaited()
@@ -168,14 +169,14 @@ class TestSubmitCode:
     @pytest.mark.asyncio
     async def test_without_a_pending_login(self, mock_hass, mfa_entry):
         coord = await _coordinator(mock_hass, mfa_entry)
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         assert await coord.async_submit_code() == SYNC_NO_CODE
         assert coord.data.sync_phase == SYNC_NO_CODE
 
     @pytest.mark.asyncio
     async def test_empty_code(self, mock_hass, mfa_entry):
         coord, api = await self._pending(mock_hass, mfa_entry)
-        coord.pending_code = "   "
+        coord.set_pending_code("   ")
         assert await coord.async_submit_code() == SYNC_INVALID_CODE
         api.async_submit_mfa_code.assert_not_awaited()
         # The login is still pending: a real code can follow.
@@ -184,7 +185,7 @@ class TestSubmitCode:
     @pytest.mark.asyncio
     async def test_good_code_syncs_and_clears(self, mock_hass, mfa_entry):
         coord, api = await self._pending(mock_hass, mfa_entry)
-        coord.pending_code = " 123456 "
+        coord.set_pending_code(" 123456 ")
         phases = []
         orig = coord._set_sync_phase
         coord._set_sync_phase = lambda phase, **kw: (
@@ -203,7 +204,7 @@ class TestSubmitCode:
     async def test_sync_with_nothing_new(self, mock_hass, mfa_entry):
         coord, api = await self._pending(mock_hass, mfa_entry)
         coord.async_manual_sync = AsyncMock(return_value=None)
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         assert await coord.async_submit_code() == SYNC_NO_DATA
 
     @pytest.mark.asyncio
@@ -211,14 +212,14 @@ class TestSubmitCode:
         coord, api = await self._pending(
             mock_hass, mfa_entry, submit=PacificPowerInvalidCode("no", 2)
         )
-        coord.pending_code = "000000"
+        coord.set_pending_code("000000")
         assert await coord.async_submit_code() == SYNC_INVALID_CODE
         assert coord.data.sync_attempts_left == 2
         assert coord.pending_code == ""
         api.async_stop.assert_not_awaited()
         # A second try goes through the same client.
         api.async_submit_mfa_code = AsyncMock()
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         assert await coord.async_submit_code() == SYNC_SYNCED
 
     @pytest.mark.asyncio
@@ -226,10 +227,10 @@ class TestSubmitCode:
         coord, api = await self._pending(
             mock_hass, mfa_entry, submit=PacificPowerInvalidCode("no", 0)
         )
-        coord.pending_code = "000000"
+        coord.set_pending_code("000000")
         assert await coord.async_submit_code() == SYNC_TOO_MANY_ATTEMPTS
         api.async_stop.assert_awaited_once()
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         assert await coord.async_submit_code() == SYNC_NO_CODE
 
     @pytest.mark.asyncio
@@ -245,7 +246,7 @@ class TestSubmitCode:
         self, mock_hass, mfa_entry, submit, phase
     ):
         coord, api = await self._pending(mock_hass, mfa_entry, submit=submit)
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         assert await coord.async_submit_code() == phase
         api.async_stop.assert_awaited_once()
 
@@ -255,7 +256,7 @@ class TestSubmitCode:
         coord.async_manual_sync = AsyncMock(
             side_effect=PacificPowerApiError("meter went away")
         )
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         assert await coord.async_submit_code() == SYNC_FAILED
         assert coord.data.sync_error == "meter went away"
         assert coord.sync_error_message == "meter went away"
@@ -269,7 +270,7 @@ class TestExpiry:
         api = _mfa_api()
         with patch(f"{COORD}.PacificPowerApi", return_value=api):
             await coord.async_request_code()
-        coord.pending_code = "123456"
+        coord.set_pending_code("123456")
         await coord._async_expire_pending()
         api.async_stop.assert_awaited_once()
         assert coord.data.sync_phase == SYNC_EXPIRED
@@ -329,14 +330,26 @@ class TestEntities:
         assert CODE_DESCRIPTION.mode == "password"
 
     @pytest.mark.asyncio
-    async def test_code_box_feeds_the_coordinator(self, mock_hass, mfa_entry):
+    async def test_code_box_is_write_only(self, mock_hass, mfa_entry):
+        """The code goes to the coordinator; the entity's state stays empty."""
         coord = await _coordinator(mock_hass, mfa_entry)
+        api = _mfa_api()
+        with patch(f"{COORD}.PacificPowerApi", return_value=api):
+            await coord.async_request_code()
         text = PacificPowerCodeText(mfa_entry, CODE_DESCRIPTION)
         await text.async_set_value(" 123456 ")
         assert coord.pending_code == "123456"
-        assert text.native_value == "123456"
-        coord.pending_code = ""
         assert text.native_value == ""
+        # Feedback comes from the status sensor instead.
+        assert coord.data.sync_phase == SYNC_CODE_ENTERED
+        assert coord.data.sync_attempts_left == 3
+
+    @pytest.mark.asyncio
+    async def test_code_without_a_login_changes_no_status(self, mock_hass, mfa_entry):
+        coord = await _coordinator(mock_hass, mfa_entry)
+        coord.set_pending_code("123456")
+        assert coord.pending_code == "123456"
+        assert coord.data.sync_phase == SYNC_IDLE
 
     @pytest.mark.asyncio
     async def test_buttons_call_the_coordinator(self, mock_hass, mfa_entry):

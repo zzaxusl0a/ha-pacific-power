@@ -178,7 +178,7 @@ Accounts that sync by hand also get three entities, so the whole sync can be don
 | Entity | What it does |
 |---|---|
 | **Request verification code** (button) | Signs in and has the utility text you a code |
-| **Verification code** (text) | Where you type the code; masked, cleared once it's used |
+| **Verification code** (text) | Where you type the code. Write-only: the box stays blank and the status shows *Code entered* |
 | **Sync now** (button) | Submits the code and imports everything new |
 | **Sync status** (sensor) | Where the sync stands: *Code sent*, *Syncing*, *Synced*, *Invalid code* and so on, with the phone and attempts left as attributes |
 
@@ -199,14 +199,7 @@ entities:
 
 The Energy Dashboard itself can't hold extra cards, but its cards can go on any dashboard next to this one.
 
-The code is single-use and expires within minutes, but Home Assistant records the text entity's state like any other. To keep codes out of the recorder's history, exclude the entity in `configuration.yaml`:
-
-```yaml
-recorder:
-  exclude:
-    entities:
-      - text.pacific_power_123_main_st_verification_code
-```
+The code never becomes the text entity's state, so it isn't written to Home Assistant's history.
 
 Between syncs the two diagnostic sensors show the age of the data, and the Energy Dashboard keeps what was imported. If you'd rather not text a code at all, the utility's portal lets you turn MFA off, and the integration then refreshes by itself.
 

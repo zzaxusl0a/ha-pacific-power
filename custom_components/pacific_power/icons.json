@@ -15,7 +15,8 @@
           "code_sent": "mdi:message-text-lock",
           "invalid_code": "mdi:cloud-alert",
           "failed": "mdi:cloud-alert",
-          "cannot_connect": "mdi:cloud-off"
+          "cannot_connect": "mdi:cloud-off",
+          "code_entered": "mdi:message-text-lock-outline"
         }
       }
     },
