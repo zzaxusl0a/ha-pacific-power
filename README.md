@@ -169,7 +169,7 @@ If your account sends a verification code by text message when you log in, the i
 2. The utility texts a code to the phone on its account. Enter it in the dialog (tick **Send a new code** and submit if it doesn't arrive).
 3. The integration signs in, imports everything new, and tells you how far the data now goes.
 
-Setup takes one code to find your account. The first sync after setup takes another, and fills in the last 30 days.
+Setup takes one code to find your account. The first sync after setup takes another, and fills in the last 90 days, which is about all the hourly history the utility keeps.
 
 Between syncs the two diagnostic sensors show the age of the data, and the Energy Dashboard keeps what was imported. If you'd rather not text a code at all, the utility's portal lets you turn MFA off, and the integration then refreshes by itself.
 

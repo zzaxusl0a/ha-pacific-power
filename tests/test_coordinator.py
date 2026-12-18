@@ -24,6 +24,8 @@ from custom_components.pacific_power.const import (
 from custom_components.pacific_power.coordinator import (
     CONSECUTIVE_FAILURES_FOR_REPAIR,
     INITIAL_HISTORY_DAYS,
+    INITIAL_HISTORY_DAYS_MANUAL,
+    MAX_HOURLY_DAYS,
     PacificPowerCoordinator,
     PacificPowerData,
     _make_stat_id,
@@ -520,6 +522,16 @@ class TestFetchStart:
         coord = _make_coordinator(mock_hass, mock_entry)
         start = await coord._fetch_start(30)
         assert (datetime.now(UTC) - start).days <= INITIAL_HISTORY_DAYS + 1
+
+    @pytest.mark.asyncio
+    async def test_no_existing_stats_manual_sync(self, mock_hass, mock_entry):
+        """A hand-run first sync has no setup timeout, so it takes 90 days."""
+        mock_get_last_statistics.return_value = {}
+        coord = _make_coordinator(mock_hass, mock_entry)
+        coord.manual_sync = True
+        start = await coord._fetch_start(3, max_days=MAX_HOURLY_DAYS)
+        days_back = (datetime.now(UTC) - start).days
+        assert days_back in (INITIAL_HISTORY_DAYS_MANUAL - 1, INITIAL_HISTORY_DAYS_MANUAL)
 
     @pytest.mark.asyncio
     async def test_with_existing_stats(self, mock_hass, mock_entry):

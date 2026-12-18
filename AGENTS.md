@@ -43,7 +43,7 @@ Call order matters:
 - Timestamps are in the utility's local time zone (Pacific or Mountain), not UTC. Parse them with `ZoneInfo` before writing HA statistics.
 - `getGreenButtonData` returns a 400 validation error even with the portal's exact request, so it isn't used.
 - Account numbers look like `XXXXXXXX-XXX`: `customerIDN` is the first 8 digits, `accountSequence` the last 3.
-- The initial backfill is capped at 30 days. The utility keeps only about 90 days of hourly data, and 365 days timed out HA's setup.
+- The initial backfill is capped at 30 days for polled entries (365 days timed out HA's setup) and 90 days for manual-sync entries, which is about all the hourly data the utility keeps.
 - Hourly refreshes overlap 3 days (daily ones 30) to keep API calls down.
 
 ## Trust boundary

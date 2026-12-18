@@ -68,6 +68,10 @@ UPDATE_INTERVAL = timedelta(hours=12)
 OVERLAP_DAYS_DAILY = 30
 OVERLAP_DAYS_HOURLY = 3
 INITIAL_HISTORY_DAYS = 30
+# A polled entry stays at 30 days so HA's setup finishes in time. A sync the
+# user runs by hand has no such limit, so its first fetch takes everything the
+# utility keeps.
+INITIAL_HISTORY_DAYS_MANUAL = 90
 # How far back one refresh may reach, whatever the stored history says. The
 # utility keeps about 90 days of hourly data, and each hourly day is one API
 # call, so an entry that sat idle for a year must not loop for hours.
@@ -442,7 +446,10 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         if last_ts:
             start = last_ts - timedelta(days=overlap_days)
         else:
-            start = now - timedelta(days=INITIAL_HISTORY_DAYS)
+            history = INITIAL_HISTORY_DAYS
+            if self.manual_sync:
+                history = INITIAL_HISTORY_DAYS_MANUAL
+            start = now - timedelta(days=history)
         return max(start, now - timedelta(days=max_days))
 
     async def _last_statistic_time(
